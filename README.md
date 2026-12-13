@@ -116,6 +116,7 @@ python main_pipeline.py --type update
 - `--zoom` (default: 14): Zoom level for tiles
 - `--skip-analysis`: Skip the analysis step
 - `--skip-gust`: Skip gust envelope processing even if gust data is available (wind processing is unaffected)
+- `--skip-surge`: Skip storm surge processing even if a surge table is available (wind processing is unaffected)
 - `--skip-precip`: Skip precipitation/runoff analysis even if MET_FORECASTS data is available (storm processing is unaffected)
 - `--skip-river-flood`: Skip GloFAS river-flood analysis even if RIVER_FORECASTS data is available (storm processing is unaffected)
 
@@ -157,6 +158,17 @@ python main_pipeline.py --type update
        `g`-prefixed threshold token. Runs automatically whenever gust data exists for the
        storm/forecast (disable with `--skip-gust`). No CCI or vulnerability views for
        gust; see `FILE_STRUCTURE.md` for the full gust file reference.
+     - Storm surge views: per-facility, tile, admin, per-member and tile-member bitmask views
+       from the surge table written by TC-ECMWF-Forecast-Pipeline
+       (`surge/{STORM}_{YYYYMMDD}T{HH}Z_surge.parquet`: maximum surge depth per coastal cell and
+       ensemble member), for depth thresholds of 0.5, 1, 2 and 3 m, written to separate
+       `*_views_surge/` directories with an `s`-prefixed threshold token in cm (`s100` = 1 m).
+       Same tile-based convention as river flood: a member floods a tile when at least one of its
+       cells in the tile reaches the threshold, the whole tile counts, and a facility takes the
+       probability of its tile. Runs in the same per-country call as wind, right after wind is
+       saved, whenever a surge table exists (disable with `--skip-surge`). Affected people and
+       facilities only: no CCI, vulnerability or JSON report for surge. See `surge_views.py` and
+       `FILE_STRUCTURE.md`.
    - Marks storm as processed in `storms.json`
 5. Sequentially after storm processing completes (not filtered by `--storm`), storm-independent
    precip/runoff analysis (`run_precip_analysis()`) runs once per invocation, against the
@@ -317,6 +329,7 @@ The pipeline supports three storage backends (configured via `DATA_PIPELINE_DB`)
 - **Admin impact views:** `{ROOT_DATA_DIR}/{VIEWS_DIR}/admin_views/`
 - **CCI views:** `mercator_views/` and `admin_views/` (with `_cci` suffix)
 - **Gust impact views:** `school_views_gust/`, `hc_views_gust/`, `shelter_views_gust/`, `wash_views_gust/`, `mercator_views_gust/`, `admin_views_gust/`, `track_views_gust/` (mirror the wind directories, `g`-prefixed thresholds, no CCI/vulnerability views)
+- **Storm surge impact views:** `school_views_surge/`, `hc_views_surge/`, `shelter_views_surge/`, `wash_views_surge/`, `mercator_views_surge/`, `admin_views_surge/`, `track_views_surge/`, `track_tile_bitmask_views_surge/` (mirror the gust directories, `s`-prefixed thresholds in cm, no CCI/vulnerability views)
 - **Tile-member bitmask views:** `track_tile_bitmask_views/` (wind), `track_tile_bitmask_views_gust/` (gust), `track_tile_bitmask_views_river/` (river flood), `track_tile_bitmask_views_precip/` (precip): per-z14-tile, per-ensemble-member 64-bit coverage bitmask; see `FILE_STRUCTURE.md` item 20 for the full schema
 - **Precip impact views (storm-independent):** `mercator_views_precip/`, `mercator_views_precipratio/` (tile-level), `admin_views_precip/`, `admin_views_precipratio/` (admin-level), `{school,hc,shelter,wash}_views_{precip,precipratio}/` (8 facility-level directories, `.parquet` not `.csv` since these carry real geometry). No CCI/vulnerability views; see `FILE_STRUCTURE.md` for full naming conventions
 - **River-flood impact views (storm-independent):** `mercator_views_river/` (tile-level), `admin_views_river/` (admin-level), `{school,hc,shelter,wash}_views_river/` (4 facility-level directories, `.parquet` not `.csv`, no tp/ratio split since river flood has only one hazard variable). No CCI/vulnerability views; see `FILE_STRUCTURE.md` for full naming conventions

@@ -8,7 +8,9 @@
 # MAGIC long river run never delays wind/gust's own trigger.
 # MAGIC
 # MAGIC This one handles wind only by default (the `skip_gust` widget defaults to `true`; `false` runs
-# MAGIC gust inline): discovery query, backlog-alert/fairness-floor batching, and
+# MAGIC gust inline), plus storm surge inline when a surge table exists for the storm forecast (the
+# MAGIC `skip_surge` widget defaults to `false`; `true` turns surge off without touching wind):
+# MAGIC discovery query, backlog-alert/fairness-floor batching, and
 # MAGIC circuit-breaker logic as described in Section 3/4 below. Schedule is storm-track-driven,
 # MAGIC matching wind/gust's real update cadence.
 # MAGIC
@@ -213,6 +215,12 @@ dbutils.widgets.text("pass2_cap_s", "")  # blank = run_complete_impact_analysis(
 # marker hand-off (see main_pipeline.py's _write_gust_pending_marker()).
 # "false" runs wind and gust inline together in the same job.
 dbutils.widgets.text("skip_gust", "true")
+# "false" (default): storm surge views are computed inline in this wind job,
+# right after each country's wind views, whenever TC-ECMWF-Forecast-Pipeline
+# wrote a surge table for the storm forecast (surge/ on Blob). It depends
+# directly on the same storm forecast, so it is kept here rather than in a
+# separate job. "true" turns surge off without touching wind.
+dbutils.widgets.text("skip_surge", "false")
 MAX_RUN_MINUTES = int(dbutils.widgets.get("max_run_minutes") or MAX_RUN_MINUTES)
 _pass1_cap_s_widget = dbutils.widgets.get("pass1_cap_s").strip()
 _pass2_cap_s_widget = dbutils.widgets.get("pass2_cap_s").strip()
@@ -222,6 +230,7 @@ _pass2_cap_s_widget = dbutils.widgets.get("pass2_cap_s").strip()
 PASS1_CAP_S_OVERRIDE = int(_pass1_cap_s_widget) if _pass1_cap_s_widget else None
 PASS2_CAP_S_OVERRIDE = int(_pass2_cap_s_widget) if _pass2_cap_s_widget else None
 SKIP_GUST = dbutils.widgets.get("skip_gust").strip().lower() == "true"
+SKIP_SURGE = dbutils.widgets.get("skip_surge").strip().lower() == "true"
 
 PIPELINE_OPS_RECIPIENTS = [
     r.strip() for r in dbutils.secrets.get("glofas-databricks-test", "pipeline_ops_recipients").split(",")
@@ -815,7 +824,8 @@ for track_id, forecast_time, countries_subset in batch:
             _pass_cap_kwargs["pass2_cap_s"] = PASS2_CAP_S_OVERRIDE
         result = run_complete_impact_analysis(track_id, date_str, countries_subset, logger, zoom=14,
                                                known_failed_facilities=known_failed_facilities,
-                                               deadline_ts=RUN_DEADLINE_TS, skip_gust=SKIP_GUST, **_pass_cap_kwargs)
+                                               deadline_ts=RUN_DEADLINE_TS, skip_gust=SKIP_GUST, skip_surge=SKIP_SURGE,
+                                               **_pass_cap_kwargs)
         wind_results.append((track_id, forecast_time, result))
         print(f"  {track_id} {date_str}: {result}")
 
@@ -932,7 +942,7 @@ if completed_storm_ids:
             storm_ids=completed_storm_ids,
             countries=list(completed_countries),
             files_written=storm_files_written,
-            refresh_families=["wind", "gust"],
+            refresh_families=["wind", "gust", "surge"],
         )
         logger.info(f"Signalled pipeline completion for storms: {completed_storm_ids} "
                     f"({storm_files_written} files written)")
