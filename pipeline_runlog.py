@@ -926,6 +926,7 @@ AOS_VIEW_FAMILY_SUFFIXES = {
     "gust": ("_gust",),
     "precip": ("_precip", "_precipratio"),
     "river": ("_river",),
+    "surge": ("_surge",),
 }
 
 
@@ -952,7 +953,8 @@ def signal_pipeline_complete(conn, storm_ids: list, countries: list, files_writt
     Called when a scheduler has written at least one file (storm, precip or river).
 
     refresh_families optionally scopes the BLOB-mode stage refresh to the
-    hazard families this run wrote (any of "wind", "gust", "precip", "river").
+    hazard families this run wrote (any of "wind", "gust", "precip", "river",
+    "surge").
     Left as None, the whole stage is refreshed.
     """
     cur = conn.cursor()

@@ -583,6 +583,75 @@ No CCI or vulnerability views for river flood, same as gust/precip.
 
 ---
 
+## Storm Surge Impact Views (per country, per storm, per forecast, per surge depth threshold)
+
+Core exposure views for storm surge (affected people and facilities only: no CCI, vulnerability or
+JSON report), built by `surge_views.py` from the surge table written by TC-ECMWF-Forecast-Pipeline's
+step 5c, `surge/{STORM}_{YYYYMMDD}T{HH}Z_surge.parquet` on Blob (or `HAZARD_LOCAL_WIND_DIR` with
+`HAZARD_DATA_SOURCE=LOCAL`, read by `get_surge_cells()`): one row per coastal cell flooded by at least
+one member, with the cell centre (`longitude`, `latitude`) and one `member_<n>` column per member
+holding the maximum surge depth above ground (m) over all lead times (member 51 = control).
+
+Surge is storm-keyed like wind and gust, but its input is a set of points, so the views follow the
+river flood convention (items 40-42): a cell belongs to the z14 tile that contains it; a member
+floods a tile at a threshold when at least one of its cells in that tile reaches the threshold; the
+tile probability is the number of members flooding it divided by 51 and the whole tile counts (no
+weighting by flooded share); a facility takes the probability of the tile that contains it, which
+keeps the tile and facility views consistent, since flooded cells are patchy within a tile.
+
+Surge runs in the wind job, in the same per-country call as wind (`create_views_from_envelopes_in_country()`),
+right after wind is saved and before gust, in its own try/except: a surge failure never affects the
+wind views and is reported in `country_errors` as `{country} surge: ...`. If no surge table exists for
+a storm/forecast (surge disabled upstream, or no low-lying coast near the storm), surge is silently
+skipped. Disable with `--skip-surge` (CLI) or the `skip_surge` widget (`04_scheduler_windgust.py`).
+
+### 43. Surge School/HC/Shelter/WASH Impact Views
+**Location:** `{ROOT_DATA_DIR}/{VIEWS_DIR}/{school,hc,shelter,wash}_views_surge/{country}_{storm}_{date}_s{depth_cm}.parquet`
+- **Example:** `geodb/aos_views/school_views_surge/JAM_MELISSA_20251028000000_s100.parquet`
+- **Format:** Parquet (GeoDataFrame)
+- **Content:** every original attribute column from the facility's cached location file (items
+  3-6), `zone_id` (facility id) and `probability` (from the facility's containing tile), with the
+  facility's own true geometry (no buffer). Contains only facilities whose probability is not 0; the
+  file is still written when empty.
+- **Created by:** `create_surge_facility_view()` → `save_surge_facility_view()`
+
+### 44. Surge Mercator Tile Impact Views
+**Location:** `{ROOT_DATA_DIR}/{VIEWS_DIR}/mercator_views_surge/{country}_{storm}_{date}_s{depth_cm}_{zoom_level}.csv`
+- **Example:** `geodb/aos_views/mercator_views_surge/JAM_MELISSA_20251028000000_s100_14.csv`
+- **Format:** CSV (DataFrame, no geometry), sparse (tiles with probability 0 dropped)
+- **Content:** `zone_id` (tile_id), `probability` and the full `E_*` breakdown, the same columns as
+  item 12 (wind) and item 33 (gust) minus CCI/vulnerability, plus trailing raw poverty columns when the
+  country is patched
+- **Created by:** `create_surge_tile_view()` → `save_surge_tile_view()`
+
+### 45. Surge Admin Level Impact Views
+**Location:** `{ROOT_DATA_DIR}/{VIEWS_DIR}/admin_views_surge/{country}_{storm}_{date}_s{depth_cm}_admin{N}.csv`
+- **Example:** `geodb/aos_views/admin_views_surge/JAM_MELISSA_20251028000000_s100_admin1.csv`
+- **Format:** CSV (DataFrame, no geometry)
+- **Content:** `tile_id` (admin zone id), `E_*` summed over the admin unit's tiles, `probability` and
+  index columns averaged, `name`; same aggregation as items 14 and 41
+- **Created by:** `create_surge_admin_view()` → `save_surge_admin_view()`
+
+### 46. Surge Track Views (per member)
+**Location:** `{ROOT_DATA_DIR}/{VIEWS_DIR}/track_views_surge/{country}_{storm}_{date}_s{depth_cm}.parquet`
+- **Example:** `geodb/aos_views/track_views_surge/JAM_MELISSA_20251028000000_s100.parquet`
+- **Format:** Parquet (DataFrame, no geometry: surge has no envelope polygon)
+- **Content:** one row per member reaching the threshold in the country, `zone_id` (member number),
+  `severity_population`, `severity_school_age_population`, `severity_infant_population`,
+  `severity_adolescent_population`, `severity_built_surface_m2` (sums over the tiles that member
+  floods), and `severity_schools`, `severity_hcs`, `severity_num_shelters`, `severity_num_wash`
+  (facilities in those tiles; NaN when the country has no data for that type)
+- **Created by:** `create_surge_tracks_view()` → `save_surge_tracks_view()`
+
+### 47. Surge Tile-Member Bitmask Views
+**Location:** `{ROOT_DATA_DIR}/{VIEWS_DIR}/track_tile_bitmask_views_surge/{country}_{storm}_{date}_s{depth_cm}.parquet`
+- **Example:** `geodb/aos_views/track_tile_bitmask_views_surge/JAM_MELISSA_20251028000000_s100.parquet`
+- **Format:** Parquet, same schema as item 20 (`tile_id` string, `bits` uint64; bit m-1 set when
+  member m floods the tile at the threshold)
+- **Created by:** `calculate_surge_tile_bitmask()` → `save_surge_tile_bitmask_view()`
+
+---
+
 ## Operational State Files
 
 The pipeline also writes small state files that are not impact views. All are written through the
@@ -704,6 +773,13 @@ The pipeline also writes small state files that are not impact views. All are wr
 - Always written with a `g` prefix in filenames (e.g. `g43`) to distinguish from wind thresholds
   of the same numeric value and to keep gust files out of any path-pattern-based classification
   that assumes wind semantics
+
+### Storm Surge Threshold Values
+- Thresholds: `50`, `100`, `200`, `300` (`SURGE_THRESHOLDS_CM` in `surge_views.py`)
+- Represent surge depth above ground in cm (0.5, 1, 2 and 3 m), integers so they can be used as
+  file name tokens and dict keys like the wind thresholds
+- Always written with an `s` prefix in filenames (e.g. `s100` for 1 m), same reason as the gust `g`
+  prefix
 
 ### Precip Threshold/Window Values
 - Forecast timestamp uses `forecast_time` (the MET_FORECASTS cycle), not a storm name/date:

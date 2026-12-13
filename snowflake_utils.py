@@ -332,6 +332,9 @@ def _read_hazard_file(hazard_type: str, filename: str) -> Optional[bytes]:
     local_dir_by_type = {
         'wind': config.HAZARD_LOCAL_WIND_DIR,
         'tracks': config.HAZARD_LOCAL_TRACKS_DIR,
+        # TC-ECMWF-Forecast-Pipeline's step 5c writes the surge table to the
+        # same local directory as the wind/gust envelopes (WIND_EXTRACTED_DIR).
+        'surge': config.HAZARD_LOCAL_WIND_DIR,
     }
     # This mapping intentionally differs from HAZARD_LOCAL_WIND_DIR's key naming: Blob's
     # actual prefixes are glofas, tracks, met, envelopes, geodb - no 'wind/' prefix - so
@@ -340,7 +343,9 @@ def _read_hazard_file(hazard_type: str, filename: str) -> Optional[bytes]:
     # write wind/gust envelope CSVs under the 'envelopes/' container prefix. The
     # hazard_type key stays 'wind' to match HAZARD_LOCAL_WIND_DIR's own naming for the
     # LOCAL case above, an unrelated, independently correct config value.
-    blob_prefix_by_type = {'wind': 'envelopes', 'tracks': 'tracks'}
+    # Surge tables are uploaded under surge/ (raster_upload_prefix() in
+    # TC-ECMWF-Forecast-Pipeline's pipeline_core.py).
+    blob_prefix_by_type = {'wind': 'envelopes', 'tracks': 'tracks', 'surge': 'surge'}
 
     if config.HAZARD_DATA_SOURCE == 'LOCAL':
         data_store = get_hazard_data_store(base_path=local_dir_by_type[hazard_type])
@@ -416,6 +421,34 @@ def get_gust_envelopes_local(track_id: str, forecast_time: str) -> pd.DataFrame:
     df.columns = df.columns.str.upper()
     df['LEAD_TIME_RANGE'] = df['LEAD_TIME'].astype(str).str.split('-').str[0].astype(int)
     return df[['FORECAST_TIME', 'TRACK_ID', 'ENSEMBLE_MEMBER', 'LEAD_TIME_RANGE', 'GUST_THRESHOLD', 'ENVELOPE_REGION']]
+
+
+def get_surge_cells(track_id: str, forecast_time: str) -> pd.DataFrame:
+    """
+    Storm surge table of one storm forecast, written by TC-ECMWF-Forecast-
+    Pipeline's step 5c: '{STORM}_{YYYYMMDD}T{HH}Z_surge.parquet', read from
+    surge/ on Blob (HAZARD_DATA_SOURCE=BLOB) or from HAZARD_LOCAL_WIND_DIR
+    (HAZARD_DATA_SOURCE=LOCAL).
+
+    Returns:
+        pd.DataFrame: cell_row, cell_col, longitude, latitude and one
+            member_<n> column per ensemble member (maximum surge depth above
+            ground in m over all lead times), one row per coastal cell flooded
+            by at least one member. Empty DataFrame when the file does not
+            exist (surge not computed upstream for this storm/cycle) or when
+            HAZARD_DATA_SOURCE=SNOWFLAKE, where the table sits on a Snowflake
+            stage this reader does not cover yet.
+    """
+    if config.HAZARD_DATA_SOURCE == 'SNOWFLAKE':
+        logger.info("Surge table not read with HAZARD_DATA_SOURCE=SNOWFLAKE (LOCAL or BLOB only), skipping surge")
+        return pd.DataFrame()
+    dt = datetime.strptime(_normalize_forecast_time(forecast_time), DATE_FORMAT_STANDARD)
+    filename = f"{track_id}_{dt.strftime('%Y%m%d')}T{dt.strftime('%H')}Z_surge.parquet"
+    raw = _read_hazard_file('surge', filename)
+    if raw is None:
+        logger.info(f"No local/blob surge table found: {filename}")
+        return pd.DataFrame()
+    return pd.read_parquet(io.BytesIO(raw))
 
 
 # Matches TC-ECMWF-Forecast-Pipeline's real, already-in-production track filename
