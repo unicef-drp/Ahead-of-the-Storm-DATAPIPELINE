@@ -106,6 +106,7 @@ from pipeline_shared import admins_overlay
 from impact_analysis import (
     load_envelopes_from_snowflake,
     load_gust_envelopes_from_snowflake,
+    load_surge_cells,
     is_envelope_in_zone,
     create_views_from_envelopes_in_country,
     save_mercator_and_admin_views,
@@ -390,7 +391,7 @@ _FORK_LOCK = threading.Lock()
 
 def _run_country_worker(country, storm, date, zoom, gdf_envelopes, gdf_envelopes_gust,
                          admin_levels_by_country, known_failed_facilities, log_level, result_queue,
-                         heartbeat_value=None, skip_wind=False):
+                         heartbeat_value=None, skip_wind=False, df_surge=None):
     """
     Runs create_views_from_envelopes_in_country() for ONE country inside its
     own OS process (see _process_one_country_isolated()'s own docstring for
@@ -461,7 +462,7 @@ def _run_country_worker(country, storm, date, zoom, gdf_envelopes, gdf_envelopes
         result = create_views_from_envelopes_in_country(
             country, storm, date, gdf_envelopes, zoom, gdf_envelopes_gust=gdf_envelopes_gust,
             admin_levels_by_country=admin_levels_by_country, heartbeat=_touch_heartbeat,
-            on_wind_complete=_report_wind_checkpoint, skip_wind=skip_wind)
+            on_wind_complete=_report_wind_checkpoint, skip_wind=skip_wind, df_surge=df_surge)
         result_queue.put(("ok", (result, _new_facility_failures(known_failed_facilities))))
     except Exception as e:
         import traceback as _tb
@@ -506,9 +507,9 @@ def _write_gust_pending_marker(storm, date, country, logger):
 
 def _process_one_country_isolated(country, storm, date, gdf_envelopes, zoom, gdf_envelopes_gust,
                                    admin_levels_by_country, known_failed_facilities, log_level,
-                                   deadline_ts=None, skip_wind=False):
+                                   deadline_ts=None, skip_wind=False, df_surge=None):
     """
-    Returns ((wrote_base, files_written, gust_error), new_failures); raises
+    Returns ((wrote_base, files_written, gust_error, surge_error), new_failures); raises
     on real failure. Same create_views_from_envelopes_in_country() call
     contract, just paired with new_failures (see
     _seed_facility_failure_cache()'s own docstring) since fork isolation
@@ -593,7 +594,7 @@ def _process_one_country_isolated(country, storm, date, gdf_envelopes, zoom, gdf
         target=_run_country_worker,
         args=(country, storm, date, zoom, gdf_envelopes, gdf_envelopes_gust,
               admin_levels_by_country, known_failed_facilities, log_level, result_queue),
-        kwargs={"heartbeat_value": heartbeat_value, "skip_wind": skip_wind},
+        kwargs={"heartbeat_value": heartbeat_value, "skip_wind": skip_wind, "df_surge": df_surge},
     )
     # See _FORK_LOCK's own module-level docstring for the full "why": only
     # the literal os.fork() instant is serialized, never the wait below.
@@ -679,18 +680,48 @@ def _process_one_country_isolated(country, storm, date, gdf_envelopes, zoom, gdf
             wrote_base, files_written = wind_checkpoint
             gust_error = (f"gust processing did not complete: subprocess exceeded "
                           f"{COUNTRY_SUBPROCESS_TIMEOUT_S}s with no progress and was terminated")
-            return (wrote_base, files_written, gust_error), set()
+            # Surge runs between the wind checkpoint and gust, so it may not
+            # have completed either: same message, only if there was surge data.
+            surge_error = (gust_error.replace("gust", "surge", 1)
+                           if df_surge is not None and not df_surge.empty and not skip_wind else None)
+            return (wrote_base, files_written, gust_error, surge_error), set()
         raise RuntimeError(
             f"{country}: subprocess exceeded {COUNTRY_SUBPROCESS_TIMEOUT_S}s with no progress "
             f"and was terminated"
         )
 
+    # One more drain: the child may have put its final result and exited between
+    # the last drain in the loop above and the liveness check, and a result already
+    # in the queue must win over the failure handling below.
+    _drain_queue()
     if final_result is None:
         # Killed before it could report anything at all, e.g. the child's
         # OWN out-of-memory kill (SIGKILL, exitcode -9) or a native-library
         # segfault. This is exactly the case this isolation is meant to
         # contain: the exit code tells us it died, but the process boundary
         # means it took nothing else down with it.
+        #
+        # If wind had already fully succeeded and saved (wind_checkpoint) and
+        # the child then died inside surge or gust, wind's result is kept, the
+        # same as the stalled-subprocess salvage above: the incomplete block is
+        # reported through gust_error / surge_error instead of the whole
+        # country being failed and retried. Only a block that was actually
+        # pending is reported (gust data present, surge data present and not
+        # skip_wind); a death with neither pending, or a clean exit, is not a
+        # post-wind failure and still raises below.
+        pending_gust = gdf_envelopes_gust is not None and not gdf_envelopes_gust.empty
+        pending_surge = df_surge is not None and not df_surge.empty and not skip_wind
+        died_abnormally = proc.exitcode not in (0, None)
+        if wind_checkpoint is not None and died_abnormally and (pending_gust or pending_surge):
+            wrote_base, files_written = wind_checkpoint
+            # Surge runs before gust inside the child and nothing marks which of the two
+            # was running, so both messages say "may not have", and any surge files
+            # already written are not counted in files_written.
+            reason = (f"subprocess exited with code {proc.exitcode} before finishing "
+                      f"(likely killed by the OS, e.g. an out-of-memory condition)")
+            gust_error = f"gust processing may not have completed: {reason}" if pending_gust else None
+            surge_error = f"surge processing may not have completed: {reason}" if pending_surge else None
+            return (wrote_base, files_written, gust_error, surge_error), set()
         raise RuntimeError(
             f"{country}: subprocess exited with code {proc.exitcode} before returning a result "
             f"(likely killed by the OS, e.g. an out-of-memory condition contained to this one country)"
@@ -2426,7 +2457,7 @@ def setup_logging(log_level="INFO"):
 # =============================================================================
 def run_complete_impact_analysis(storm, date, countries, logger, zoom, skip_gust=False, known_failed_facilities=None,
                                   deadline_ts=None, pass1_cap_s=COUNTRY_PASS1_CAP_S, pass2_cap_s=COUNTRY_PASS2_CAP_S,
-                                  skip_wind=False):
+                                  skip_wind=False, skip_surge=False):
     """
     Complete impact analysis orchestration.
 
@@ -2438,6 +2469,10 @@ def run_complete_impact_analysis(storm, date, countries, logger, zoom, skip_gust
     Also loads gust envelope data (if available) and generates core exposure gust
     views alongside the wind views, for the same affected countries. Gust data is
     optional per storm/forecast; its absence never affects the wind results.
+
+    Also loads the storm surge table (if available) and generates core
+    exposure surge views for the same affected countries, in the same
+    per-country call as wind (surge_views.py). Same optional contract as gust.
 
     Args:
         storm: Storm name (e.g., 'FUNG-WONG', 'JERRY')
@@ -2455,7 +2490,9 @@ def run_complete_impact_analysis(storm, date, countries, logger, zoom, skip_gust
             envelope data is still loaded and still used for the country
             affected/not-affected prefilter above (gust envelopes cover
             substantially the same footprint), just never turned into wind
-            views/saves.
+            views/saves. Surge is never loaded or processed with skip_wind.
+        skip_surge: If True, skip storm surge processing even if a surge
+            table is available (wind processing is unaffected either way)
         known_failed_facilities: a mutable set of (country, facility_type)
             pairs already known to fail this pipeline run (across storms and
             across the wind/gust -> precip -> river phase sequence: see
@@ -2723,6 +2760,13 @@ def run_complete_impact_analysis(storm, date, countries, logger, zoom, skip_gust
 
         logger.info(f"Processing {len(affected_countries)} affected country/countries: {', '.join(affected_countries)}")
 
+        # Storm surge table: optional, independent of wind/gust, wind job only.
+        # Loaded only now that at least one country is affected, so a storm the
+        # pre-filter skips never lists or downloads surge/ from Blob.
+        df_surge = pd.DataFrame() if (skip_surge or skip_wind) else load_surge_cells(storm, date)
+        if not df_surge.empty:
+            logger.info(f"Loaded storm surge table: {len(df_surge):,} flooded cells")
+
         # Admin levels listed ONCE across every affected country, not per
         # country: get_initialized_admin_levels() lists the WHOLE shared
         # admin_views/ directory and filters client-side by country prefix,
@@ -2783,10 +2827,10 @@ def run_complete_impact_analysis(storm, date, countries, logger, zoom, skip_gust
             if deadline_ts is not None:
                 country_deadline = min(country_deadline, deadline_ts)
             try:
-                (wrote_base, files_written_for_country, gust_error), new_failures = _process_one_country_isolated(
+                (wrote_base, files_written_for_country, gust_error, surge_error), new_failures = _process_one_country_isolated(
                     country, storm, date, gdf_envelopes, zoom, gdf_envelopes_gust,
                     admin_levels_by_country, known_failed_facilities, _log_level_name,
-                    deadline_ts=country_deadline, skip_wind=skip_wind)
+                    deadline_ts=country_deadline, skip_wind=skip_wind, df_surge=df_surge)
                 # .update(), not |=: known_failed_facilities isn't declared
                 # nonlocal in this closure, and |= is an assignment target,
                 # not a pure mutation: Python would treat it as a brand-new
@@ -2811,6 +2855,9 @@ def run_complete_impact_analysis(storm, date, countries, logger, zoom, skip_gust
                 # rather than only ever existing in the container's own stdout log.
                 if gust_error:
                     country_errors.append(f"{country} gust: {gust_error}")
+                # Same for surge.
+                if surge_error:
+                    country_errors.append(f"{country} surge: {surge_error}")
                 return False
             except _CountryStillWorkingError:
                 logger.warning(
@@ -4313,7 +4360,7 @@ class ImpactPipelineStats:
 # =============================================================================
 # PIPELINE EXECUTION FUNCTIONS
 # =============================================================================
-def run_hurricane_pipeline(storm, forecast_time, countries=None, skip_analysis=False, log_level="INFO", zoom=14, skip_gust=False, known_failed_facilities=None):
+def run_hurricane_pipeline(storm, forecast_time, countries=None, skip_analysis=False, log_level="INFO", zoom=14, skip_gust=False, known_failed_facilities=None, skip_surge=False):
     """
     Run the complete hurricane impact analysis pipeline for a single
     storm/forecast, tracking execution statistics and handling errors
@@ -4328,6 +4375,8 @@ def run_hurricane_pipeline(storm, forecast_time, countries=None, skip_analysis=F
         zoom: Zoom level for mercator tiles. Default: 14.
         skip_gust: If True, skip gust envelope processing even if gust data is
             available (wind processing is unaffected either way)
+        skip_surge: If True, skip storm surge processing even if a surge
+            table is available (wind processing is unaffected either way)
         known_failed_facilities: passed straight through to
             run_complete_impact_analysis() - see that function's own
             docstring for the full "why" and the mutate-in-place contract.
@@ -4374,7 +4423,7 @@ def run_hurricane_pipeline(storm, forecast_time, countries=None, skip_analysis=F
                 analysis_date = forecast_time
             
             # Run complete impact analysis orchestration
-            analysis_result = run_complete_impact_analysis(storm, analysis_date, countries, logger, zoom, skip_gust=skip_gust, known_failed_facilities=known_failed_facilities)
+            analysis_result = run_complete_impact_analysis(storm, analysis_date, countries, logger, zoom, skip_gust=skip_gust, known_failed_facilities=known_failed_facilities, skip_surge=skip_surge)
             
             if analysis_result["success"]:
                 stats.analysis_success = True
@@ -4569,7 +4618,7 @@ def patch_pipeline(countries, zoom, columns, log_level="INFO"):
 # =============================================================================
 # UPDATE FUNCTIONS
 # =============================================================================
-def update_storms(countries, skip_analysis, log_level, zoom, rewrite, time_delta, target_date=None, target_storm=None, skip_gust=False, known_failed_facilities=None):
+def update_storms(countries, skip_analysis, log_level, zoom, rewrite, time_delta, target_date=None, target_storm=None, skip_gust=False, known_failed_facilities=None, skip_surge=False):
     """
     Update pipeline: Process hurricane data from Snowflake for matching storms.
 
@@ -4596,6 +4645,8 @@ def update_storms(countries, skip_analysis, log_level, zoom, rewrite, time_delta
         target_storm: Optional specific storm name to filter (e.g., 'FUNG-WONG')
         skip_gust: If True, skip gust envelope processing even if gust data is
             available (wind processing is unaffected either way)
+        skip_surge: If True, skip storm surge processing even if a surge
+            table is available (wind processing is unaffected either way)
         known_failed_facilities: see run_complete_impact_analysis()'s own
             docstring for the full "why" and the mutate-in-place contract.
             None (the default) creates a fresh, run-scoped set here; either
@@ -4765,7 +4816,8 @@ def update_storms(countries, skip_analysis, log_level, zoom, rewrite, time_delta
             log_level=log_level,
             zoom=zoom,
             skip_gust=skip_gust,
-            known_failed_facilities=known_failed_facilities
+            known_failed_facilities=known_failed_facilities,
+            skip_surge=skip_surge
         )
 
         if loop_stats.analysis_success:
@@ -5034,6 +5086,12 @@ def main():
     )
 
     parser.add_argument(
+        "--skip-surge",
+        action="store_true",
+        help="Skip storm surge processing even if a surge table is available (wind processing is unaffected)"
+    )
+
+    parser.add_argument(
         "--skip-precip",
         action="store_true",
         help="Skip precipitation/runoff analysis even if MET_FORECASTS data is available (storm processing is unaffected)"
@@ -5092,7 +5150,8 @@ def main():
                 time_delta=args.time_delta,
                 target_date=args.date,
                 target_storm=args.storm,
-                skip_gust=args.skip_gust
+                skip_gust=args.skip_gust,
+                skip_surge=args.skip_surge
             )
 
             # Precip/runoff is storm-independent ambient data, run once per

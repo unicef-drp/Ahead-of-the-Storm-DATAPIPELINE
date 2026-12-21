@@ -926,7 +926,11 @@ AOS_VIEW_FAMILY_SUFFIXES = {
     "gust": ("_gust",),
     "precip": ("_precip", "_precipratio"),
     "river": ("_river",),
+    "surge": ("_surge",),
 }
+# Families whose scoped stage refresh may fail without failing the completion
+# signal (see signal_pipeline_complete()).
+_BEST_EFFORT_REFRESH_FAMILIES = frozenset({"surge"})
 
 
 def blob_refresh_subpaths(families) -> list:
@@ -952,7 +956,8 @@ def signal_pipeline_complete(conn, storm_ids: list, countries: list, files_writt
     Called when a scheduler has written at least one file (storm, precip or river).
 
     refresh_families optionally scopes the BLOB-mode stage refresh to the
-    hazard families this run wrote (any of "wind", "gust", "precip", "river").
+    hazard families this run wrote (any of "wind", "gust", "precip", "river",
+    "surge").
     Left as None, the whole stage is refreshed.
     """
     cur = conn.cursor()
@@ -979,8 +984,21 @@ def signal_pipeline_complete(conn, storm_ids: list, countries: list, files_writt
             # so the cost does not grow with the size of the whole container.
             # Files outside these directories are picked up by the periodic
             # unscoped refresh task. Default (None) keeps the unscoped refresh.
-            for subpath in blob_refresh_subpaths(refresh_families):
-                cur.execute(f"ALTER STAGE AOTS.TC_ECMWF.AOTS_ANALYSIS_BLOB REFRESH SUBPATH = '{subpath}'")
+            blob_refresh_subpaths(refresh_families)  # raises on an unknown family before any statement runs
+            for family in refresh_families:
+                for subpath in blob_refresh_subpaths([family]):
+                    try:
+                        cur.execute(f"ALTER STAGE AOTS.TC_ECMWF.AOTS_ANALYSIS_BLOB REFRESH SUBPATH = '{subpath}'")
+                    except Exception as e:
+                        if family not in _BEST_EFFORT_REFRESH_FAMILIES:
+                            raise
+                        # Surge folders only exist once a storm with a surge
+                        # table has been processed. A refresh that fails here
+                        # must not stop the completion record below, which
+                        # wind needs; the periodic unscoped refresh picks the
+                        # files up.
+                        logging.getLogger(__name__).warning(
+                            f"Stage refresh of {subpath} failed ({e}), continuing without it")
         else:
             cur.execute("ALTER STAGE AOTS.TC_ECMWF.AOTS_ANALYSIS_BLOB REFRESH")
     elif data_pipeline_db == "SNOWFLAKE":

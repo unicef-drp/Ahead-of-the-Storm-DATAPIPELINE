@@ -86,13 +86,15 @@ Module structure (sections in order, this file only):
                                        and its private helpers
     MAIN IMPACT ANALYSIS: create_views_from_envelopes_in_country
     SNOWFLAKE DATA LOADING: load_envelopes_from_snowflake,
-                                       load_gust_envelopes_from_snowflake
+                                       load_gust_envelopes_from_snowflake,
+                                       load_surge_cells
 """
 
 import io
 import json
 import os
 import sys
+import time
 import logging
 import warnings
 import geopandas as gpd
@@ -124,6 +126,7 @@ from country_utils import update_country_initialized
 from snowflake_utils import (
     get_envelopes,
     get_gust_envelopes,
+    get_surge_cells,
     convert_envelopes_to_geodataframe,
 )
 
@@ -178,6 +181,10 @@ from sparse_output import (
     sparsify_tile_frame,
 )
 from sparse_build import EnvelopeSparse
+
+# Storm surge views (tile-based, river flood convention). surge_views imports
+# impact_analysis only lazily inside a function, so there is no import cycle.
+from surge_views import SURGE_VIEW_DIRS, create_surge_views_in_country
 
 # =============================================================================
 # CONSTANTS
@@ -3493,7 +3500,7 @@ def calculate_tile_member_bitmask(gdf_envelopes, gdf_tiles, threshold_column='wi
 # =============================================================================
 def create_views_from_envelopes_in_country(country, storm, date, gdf_envelopes, zoom, gdf_envelopes_gust=None,
                                             admin_levels_by_country=None, heartbeat=None, on_wind_complete=None,
-                                            skip_wind=False):
+                                            skip_wind=False, df_surge=None):
     """
     Create and save all impact views for a country from hurricane envelopes.
 
@@ -3509,6 +3516,8 @@ def create_views_from_envelopes_in_country(country, storm, date, gdf_envelopes, 
     - Track views (severity metrics per ensemble member)
     - Gust envelope core exposure views (school/HC/shelter/WASH/tiles/admin/tracks
       only, if gdf_envelopes_gust is provided; no CCI/vulnerability/report for gust)
+    - Storm surge core exposure views (school/HC/shelter/WASH/tiles/admin/tracks/
+      bitmask only, if df_surge is provided; see surge_views.py)
 
     Args:
         country: ISO3 country code
@@ -3561,6 +3570,14 @@ def create_views_from_envelopes_in_country(country, storm, date, gdf_envelopes, 
             redoing wind's own view creation for a country wind has already
             finished. on_wind_complete is never invoked when this is True
             (there is no real wind completion to report).
+        df_surge: Optional storm surge table for this storm/forecast
+            (get_surge_cells(): one row per flooded coastal cell, one
+            member_<n> depth column per member). None or empty means no surge
+            for this storm/forecast: surge views are skipped, wind and gust
+            are unaffected. Ignored when skip_wind is True (the gust-only
+            scheduler never redoes surge). Processed right after wind's own
+            checkpoint and before gust, in its own try/except, so a surge
+            failure never discards the wind results.
 
     Note:
         Base data (mercator tiles, admin views) are loaded if available, or created
@@ -3568,7 +3585,9 @@ def create_views_from_envelopes_in_country(country, storm, date, gdf_envelopes, 
         created during --type initialize. Add new levels with --type patch --columns adminN.
 
     Returns:
-        tuple[bool, int, str | None]: (wrote_base_parquet, files_written, gust_error).
+        tuple[bool, int, str | None, str | None]: (wrote_base_parquet,
+            files_written, gust_error, surge_error). surge_error follows the
+            same contract as gust_error below, for the surge block.
             files_written is a real running count of impact files actually saved
             this call (varies with active wind thresholds, admin levels, and gust
             presence), not a fixed placeholder, feeds TC_PIPELINE_RUN_LOG/
@@ -3587,6 +3606,8 @@ def create_views_from_envelopes_in_country(country, storm, date, gdf_envelopes, 
     # Computed once, reused both for the stale-cleanup dir list below and the
     # gust branch further down, so the two can never drift out of sync.
     process_gust = gdf_envelopes_gust is not None and not gdf_envelopes_gust.empty
+    # Same, for surge. Never with skip_wind: surge runs in the wind job only.
+    process_surge = df_surge is not None and not df_surge.empty and not skip_wind
 
     if admin_levels_by_country is not None:
         admin_levels = admin_levels_by_country.get(country) or [1]
@@ -3631,6 +3652,8 @@ def create_views_from_envelopes_in_country(country, storm, date, gdf_envelopes, 
     if process_gust:
         view_dirs_to_clean += ['school_views_gust', 'hc_views_gust', 'shelter_views_gust', 'wash_views_gust',
                                'mercator_views_gust', 'admin_views_gust', 'track_views_gust', 'track_tile_bitmask_views_gust']
+    if process_surge:
+        view_dirs_to_clean += SURGE_VIEW_DIRS
     existing_before = {}
     for view_dir in view_dirs_to_clean:
         dir_path = os.path.join(ROOT_DATA_DIR, VIEWS_DIR, view_dir)
@@ -3897,6 +3920,56 @@ def create_views_from_envelopes_in_country(country, storm, date, gdf_envelopes, 
         # docstring for the full "why".
         on_wind_complete(wrote_base_parquet, files_written)
 
+    # --- Storm surge (optional, core exposure views only) ---
+    # Runs in the wind job (it depends directly on the same storm forecast),
+    # right after wind's checkpoint and before gust, so it is never delayed by
+    # gust. Same isolation contract as gust below: its own try/except, wind
+    # views already saved are never discarded. Tile-based like river flood
+    # (surge_views.py), reusing the tiles, admin levels and facilities already
+    # loaded above; elapsed time and memory are logged so the cost of surge
+    # inside the wind job stays visible.
+    surge_error = None
+    if process_surge:
+        try:
+            surge_t0 = time.perf_counter()
+            rss_before = _rss_mb()
+            logger.info(f"    Processing storm surge ({len(df_surge):,} flooded cells)...")
+            surge_facilities = {}
+            for ftype, gdf_fac, id_col, label in (('school', gdf_schools, 'school_id_giga', 'school'),
+                                                  ('hc', _filter_hcs_to_relevant_types(gdf_hcs), 'osm_id', 'health center'),
+                                                  ('shelter', gdf_shelters, 'osm_id', 'shelter'),
+                                                  ('wash', gdf_wash, 'osm_id', 'WASH facility')):
+                if gdf_fac is not None and not gdf_fac.empty:
+                    surge_facilities[ftype] = (_ensure_unique_zone_ids(gdf_fac, id_col, label), id_col)
+            surge_admin_inputs = {level: (gdf_admin_by_level[level], gdf_tiles_for_admin_by_level[level])
+                                  for level in admin_levels if level in gdf_admin_by_level}
+            surge_files, surge_paths = create_surge_views_in_country(
+                country, storm, date, df_surge, zoom, gdf_tiles,
+                admin_inputs=surge_admin_inputs, facilities=surge_facilities, heartbeat=heartbeat)
+            written_paths |= surge_paths
+            files_written += surge_files
+            rss_after = _rss_mb()
+            mem_note = (f", RSS {rss_before:,.0f} -> {rss_after:,.0f} MB"
+                        if rss_before is not None and rss_after is not None else "")
+            logger.info(f"    Surge views for {country}: {surge_files} files in "
+                        f"{time.perf_counter() - surge_t0:.1f} s{mem_note}")
+        except Exception as e:
+            surge_error = str(e)
+            logger.warning(
+                f"    Storm surge processing failed for {country}/{storm}/{date}, "
+                f"surge views skipped this run, wind views unaffected: {e}",
+                exc_info=True,
+            )
+            # The stale-file cleanup at the end of this function deletes every
+            # pre-existing file this call did not rewrite. After a surge failure
+            # that would also delete the complete surge views a previous run of
+            # this same storm/forecast already wrote, so leave the surge
+            # directories out of the cleanup: a failed run keeps what was there.
+            for surge_dir in SURGE_VIEW_DIRS:
+                existing_before.pop(surge_dir, None)
+    elif not skip_wind:
+        logger.info(f"    No storm surge data for {country}/{storm}/{date}, skipping surge views")
+
     # --- Gust envelopes (optional, core exposure views only) ---
     # No CCI, vulnerability, or JSON report for gust
     # Wrapped in its own try/except: wind processing above
@@ -4035,7 +4108,16 @@ def create_views_from_envelopes_in_country(country, storm, date, gdf_envelopes, 
                 except Exception as e:
                     logger.warning(f"Could not remove stale file {f} in {view_dir}: {e}")
 
-    return wrote_base_parquet, files_written, gust_error
+    return wrote_base_parquet, files_written, gust_error, surge_error
+
+
+def _rss_mb():
+    """Resident memory of this process in MB, or None when psutil is unavailable."""
+    try:
+        import psutil
+        return psutil.Process().memory_info().rss / 1e6
+    except Exception:
+        return None
 
 
 # =============================================================================
@@ -4095,4 +4177,30 @@ def load_gust_envelopes_from_snowflake(storm, date):
 
     except Exception as e:
         logger.warning(f"Error loading gust envelopes: {str(e)}", exc_info=True)
+        return pd.DataFrame()
+
+
+def load_surge_cells(storm, date):
+    """
+    Load the storm surge table of one storm forecast (get_surge_cells(),
+    written by TC-ECMWF-Forecast-Pipeline's step 5c), same date handling as
+    load_gust_envelopes_from_snowflake().
+
+    Surge is optional per storm/forecast (PROCESS_SURGE off upstream, or no
+    low-lying coast near the storm): always returns a DataFrame, empty when
+    there is no table or it cannot be read, never raises, so "no surge" is a
+    normal outcome for the caller.
+    """
+    if len(date) == 14:  # YYYYMMDDHHMMSS format
+        forecast_time = pd.to_datetime(date, format="%Y%m%d%H%M%S").strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        forecast_time = date
+
+    try:
+        df_surge = get_surge_cells(storm, forecast_time)
+        if df_surge.empty:
+            logger.info(f"No storm surge table found for {storm} at {forecast_time}")
+        return df_surge
+    except Exception as e:
+        logger.warning(f"Error loading storm surge table: {str(e)}", exc_info=True)
         return pd.DataFrame()
