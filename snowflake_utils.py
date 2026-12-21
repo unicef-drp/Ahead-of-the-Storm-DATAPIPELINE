@@ -439,6 +439,9 @@ def get_surge_cells(track_id: str, forecast_time: str) -> pd.DataFrame:
             HAZARD_DATA_SOURCE=SNOWFLAKE, where the table sits on a Snowflake
             stage this reader does not cover yet.
     """
+    # The producer names the file from the forecast time; with no forecast time
+    # it writes '{STORM}_surge.parquet', which cannot be matched to a cycle and is
+    # deliberately never read here (it would be some other cycle's data).
     if config.HAZARD_DATA_SOURCE == 'SNOWFLAKE':
         logger.info("Surge table not read with HAZARD_DATA_SOURCE=SNOWFLAKE (LOCAL or BLOB only), skipping surge")
         return pd.DataFrame()

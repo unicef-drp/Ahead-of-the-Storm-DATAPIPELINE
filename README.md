@@ -164,9 +164,10 @@ python main_pipeline.py --type update
        ensemble member), for depth thresholds of 0.5, 1, 2 and 3 m, written to separate
        `*_views_surge/` directories with an `s`-prefixed threshold token in cm (`s100` = 1 m).
        Same tile-based convention as river flood: a member floods a tile when at least one of its
-       cells in the tile reaches the threshold, the whole tile counts, and a facility takes the
-       probability of its tile. Runs in the same per-country call as wind, right after wind is
-       saved, whenever a surge table exists (disable with `--skip-surge`). Affected people and
+       cells in the tile reaches the threshold, the whole tile counts (an upper bound of the exposure,
+       see `FILE_STRUCTURE.md`), and a facility takes the probability of its tile. Runs in the same
+       per-country call as wind, right after wind is saved, whenever a surge table exists (disable
+       with `--skip-surge`). Affected people and
        facilities only: no CCI, vulnerability or JSON report for surge. See `surge_views.py` and
        `FILE_STRUCTURE.md`.
    - Marks storm as processed in `storms.json`
