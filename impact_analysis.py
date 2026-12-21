@@ -111,7 +111,7 @@ if project_root not in sys.path:
 from config import config
 
 # Import GigaSpatial components
-from gigaspatial.handlers import RWIHandler
+from gigaspatial.handlers import AdminBoundaries, RWIHandler
 from gigaspatial.processing import convert_to_geodataframe, buffer_geodataframe
 from gigaspatial.processing.geo import aggregate_points_to_zones
 from gigaspatial.generators import GeometryBasedZonalViewGenerator, MercatorViewGenerator, AdminBoundariesViewGenerator
@@ -2602,6 +2602,31 @@ def save_vulnerability_admin(gdf, country, storm, date, admin_level=1):
     return out_path
 
 
+# (country, admin_level) pairs GeoRepo has positively reported as having no boundaries.
+# Only positive answers are kept: an error or a non-empty answer is never cached, so a
+# transient failure is asked again next time.
+_GEOREPO_NO_ADMIN_LEVEL = set()
+
+
+def _georepo_reports_no_admin_level(country, admin_level):
+    """
+    True only when GeoRepo answers that `country` has no boundaries at `admin_level`.
+    Any error, or any non-empty answer, returns False, so an unreachable GeoRepo or an
+    existing level keeps the caller's fail-loudly behaviour.
+    """
+    if (country, admin_level) in _GEOREPO_NO_ADMIN_LEVEL:
+        return True
+    try:
+        boundaries = AdminBoundaries.create(country_code=country, admin_level=admin_level).boundaries
+    except Exception as e:
+        logger.warning(f"    {country}: could not ask GeoRepo whether admin{admin_level} exists ({e})")
+        return False
+    if len(boundaries) == 0:
+        _GEOREPO_NO_ADMIN_LEVEL.add((country, admin_level))
+        return True
+    return False
+
+
 def load_admin_view(country, admin_level=1):
     """Load admin view for country"""
     file_name = f"{country}_admin{admin_level}.parquet"
@@ -3814,6 +3839,10 @@ def create_views_from_envelopes_in_country(country, storm, date, gdf_envelopes, 
             gdf_admin = load_admin_view(country, admin_level=admin_level)
             logger.info(f"    Loaded existing admin{admin_level}: {len(gdf_admin)} regions")
         except Exception as e:
+            if _georepo_reports_no_admin_level(country, admin_level):
+                logger.error(f"    {country}: GeoRepo has no admin{admin_level} boundaries for this country, "
+                             f"skipping admin{admin_level} views ({e})")
+                continue
             logger.error(f"    {country}: Admin{admin_level} view missing, creating on-the-fly ({e}). Run --type initialize first.")
             gdf_admin = create_admin_country_layer(country, rewrite=0, admin_level=admin_level, fast_fail=True)
             save_admin_view(gdf_admin, country, admin_level=admin_level)
@@ -3882,6 +3911,10 @@ def create_views_from_envelopes_in_country(country, storm, date, gdf_envelopes, 
             written_paths.add(save_vulnerability_admin(vuln_admin_view, country, storm, date, admin_level=admin_level))
             files_written += 1
             heartbeat()
+
+    # A level skipped above (GeoRepo has no boundaries for it) has no admin view or tile
+    # mapping; the gust and surge passes below handle only the levels that were loaded.
+    admin_levels = [level for level in admin_levels if level in gdf_admin_by_level]
 
     if not skip_wind:
         # Tracks
