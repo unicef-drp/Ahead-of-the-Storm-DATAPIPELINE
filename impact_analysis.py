@@ -3960,6 +3960,13 @@ def create_views_from_envelopes_in_country(country, storm, date, gdf_envelopes, 
                 f"surge views skipped this run, wind views unaffected: {e}",
                 exc_info=True,
             )
+            # The stale-file cleanup at the end of this function deletes every
+            # pre-existing file this call did not rewrite. After a surge failure
+            # that would also delete the complete surge views a previous run of
+            # this same storm/forecast already wrote, so leave the surge
+            # directories out of the cleanup: a failed run keeps what was there.
+            for surge_dir in SURGE_VIEW_DIRS:
+                existing_before.pop(surge_dir, None)
     elif not skip_wind:
         logger.info(f"    No storm surge data for {country}/{storm}/{date}, skipping surge views")
 

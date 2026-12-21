@@ -86,10 +86,10 @@ SURGE_THRESHOLDS_CM = (50, 100, 200, 300)
 # Columns of the surge table that hold one member's depth (m).
 _MEMBER_COLUMN = re.compile(r'^member_(\d+)$')
 
-# Tile columns summed per member in the per-member (tracks) view, same set as
-# the wind tracks view.
-_TRACK_TILE_COLUMNS = ['population', 'school_age_population', 'infant_population',
-                       'adolescent_population', 'built_surface_m2']
+# Tile columns summed per member in the per-member (tracks) view, same set and
+# same order as the wind tracks view (create_tracks_view_from_envelopes()).
+_TRACK_TILE_COLUMNS = ['population', 'adolescent_population', 'school_age_population',
+                       'infant_population', 'built_surface_m2']
 
 # Facility types: (key used in file names and track columns, track column name).
 FACILITY_TYPES = {
@@ -133,40 +133,59 @@ def _popcount_u64(bits_arr: np.ndarray) -> np.ndarray:
 def surge_member_columns(df_cells: pd.DataFrame) -> List[Tuple[int, str]]:
     """
     (member number, column name) for every member_<n> column of the surge
-    table, sorted by member number. Members outside 1..64 cannot be stored in
-    the uint64 bitmask and raise.
+    table, sorted by member number. Member numbers outside 1..FULL_ENSEMBLE_SIZE
+    (51) raise: the probability denominator is the fixed ensemble size, so a
+    member 52 would push a tile's probability above 1 (the uint64 bitmask
+    itself holds up to 64 members).
     """
     members = []
     for col in df_cells.columns:
         m = _MEMBER_COLUMN.match(str(col))
         if m:
             members.append((int(m.group(1)), col))
-    bad = [n for n, _ in members if not 1 <= n <= 64]
+    bad = [n for n, _ in members if not 1 <= n <= FULL_ENSEMBLE_SIZE]
     if bad:
-        raise ValueError(f"Surge table has member numbers outside 1..64: {bad}")
+        raise ValueError(f"Surge table has member numbers outside 1..{FULL_ENSEMBLE_SIZE}: {bad}")
     return sorted(members)
 
 
 def assign_cells_to_tiles(df_cells: pd.DataFrame, gdf_tiles: gpd.GeoDataFrame) -> pd.Series:
     """
-    tile_id of each surge cell, indexed like df_cells, for the cells whose
-    centre falls inside one of the country's tiles ('within', same predicate
-    as river flood's pixel-to-tile join). Cells outside the country's tile
-    grid are dropped, which is also what restricts a storm-wide surge table
-    to one country.
+    tile_id of each surge cell, for the cells whose centre falls inside one of
+    the country's tiles ('within', same predicate as river flood's pixel-to-tile
+    join). Cells outside the country's tile grid are dropped, which is also what
+    restricts a storm-wide surge table to one country.
+
+    The result is indexed by the POSITION of the cell in df_cells (0..n-1), not
+    by df_cells.index, so it stays correct for any index. A cell centre exactly
+    on a tile edge matches no tile under 'within' and is dropped, the same as
+    river flood's pixel join; tiles do not overlap, so no cell matches two.
+
+    Cells are first cut down to the bounding box of the country's tiles with a
+    plain numpy mask, so a storm-wide table (every country's coast) does not
+    build and join millions of points per country.
     """
     if df_cells.empty or gdf_tiles.empty:
         return pd.Series(dtype=object, name='tile_id')
-    points = gpd.GeoDataFrame(
-        index=df_cells.index,
-        geometry=gpd.points_from_xy(df_cells['longitude'], df_cells['latitude']),
-        crs='EPSG:4326',
-    )
     tiles = gdf_tiles[['tile_id', 'geometry']]
-    if tiles.crs is not None and tiles.crs != points.crs:
-        tiles = tiles.to_crs(points.crs)
+    points_crs = 'EPSG:4326'
+    if tiles.crs is not None and tiles.crs != points_crs:
+        tiles = tiles.to_crs(points_crs)
+    min_x, min_y, max_x, max_y = tiles.total_bounds
+    lon = df_cells['longitude'].to_numpy(dtype=np.float64)
+    lat = df_cells['latitude'].to_numpy(dtype=np.float64)
+    in_bounds = (lon >= min_x) & (lon <= max_x) & (lat >= min_y) & (lat <= max_y)
+    positions = np.flatnonzero(in_bounds)
+    if positions.size == 0:
+        return pd.Series(dtype=object, name='tile_id')
+    points = gpd.GeoDataFrame(
+        index=positions,
+        geometry=gpd.points_from_xy(lon[positions], lat[positions]),
+        crs=points_crs,
+    )
     joined = gpd.sjoin(points, tiles, how='inner', predicate='within')
-    # A cell exactly on a shared tile corner can match two tiles; keep one.
+    # Tiles do not overlap, so this is a no-op for a real grid; it only keeps
+    # one tile per cell if a malformed (overlapping) grid ever matches two.
     joined = joined[~joined.index.duplicated(keep='first')]
     return joined['tile_id']
 
@@ -199,24 +218,30 @@ def calculate_surge_tile_bitmask(df_cells: pd.DataFrame, gdf_tiles: gpd.GeoDataF
         return {th: _empty_bitmask_frame() for th in thresholds_cm}
 
     members = surge_member_columns(df_cells)
-    cells = df_cells.loc[cell_tiles.index]
+    # cell_tiles is indexed by the position of each cell in df_cells.
+    positions = cell_tiles.index.to_numpy()
     tile_codes, tile_ids = pd.factorize(cell_tiles.to_numpy())
     order = np.argsort(tile_codes, kind='stable')
     sorted_codes = tile_codes[order]
     starts = np.flatnonzero(np.r_[True, sorted_codes[1:] != sorted_codes[:-1]])
     group_tile_ids = tile_ids[sorted_codes[starts]]
 
-    depth = (cells[[col for _, col in members]].to_numpy(dtype=np.float64)
-             if members else np.empty((len(cells), 0)))
-    member_bits = np.array([np.uint64(1) << np.uint64(n - 1) for n, _ in members], dtype=np.uint64)
+    # One pass per member over a single float32 vector of the country's cells,
+    # all thresholds at once, so memory stays at a few (cells,) vectors however
+    # many members there are. Depths are float32 in the table, so the thresholds
+    # are cast to float32 to compare like with like (a stored 0.7 m reaches a
+    # 70 cm threshold). NaN compares False: a member without data never hits.
+    thresholds_f32 = {th: np.float32(th / 100.0) for th in thresholds_cm}
+    cell_bits = {th: np.zeros(len(positions), dtype=np.uint64) for th in thresholds_cm}
+    for number, col in members:
+        depth = df_cells[col].to_numpy(dtype=np.float32)[positions]
+        member_bit = np.uint64(1) << np.uint64(number - 1)
+        for th in thresholds_cm:
+            cell_bits[th][depth >= thresholds_f32[th]] |= member_bit
 
     out = {}
     for th in thresholds_cm:
-        # NaN compares False: a member without data never hits.
-        hit = depth >= th / 100.0
-        cell_bits = np.bitwise_or.reduce(np.where(hit, member_bits, np.uint64(0)), axis=1) \
-            if members else np.zeros(len(cells), dtype=np.uint64)
-        tile_bits = np.bitwise_or.reduceat(cell_bits[order].astype(np.uint64), starts)
+        tile_bits = np.bitwise_or.reduceat(cell_bits[th][order], starts)
         nonzero = tile_bits != 0
         if not nonzero.any():
             out[th] = _empty_bitmask_frame()
@@ -357,18 +382,51 @@ def create_surge_facility_view(gdf_facilities: gpd.GeoDataFrame, facility_tile_m
     return merged.drop(columns=['tile_id']).rename(columns={id_column: 'zone_id'})
 
 
+def prepare_surge_track_inputs(gdf_tiles: gpd.GeoDataFrame,
+                               facility_tile_maps: Optional[Dict[str, pd.DataFrame]] = None
+                               ) -> Tuple[pd.DataFrame, Dict[str, Optional[pd.Series]]]:
+    """
+    The per-country inputs of create_surge_tracks_view(), built once and reused
+    for every threshold: the tile columns summed per member as a plain
+    DataFrame indexed by string tile_id (no geometry, so no GeoDataFrame copy
+    per threshold), and the number of facilities per tile for each facility type
+    (None when the country has no data for that type).
+    """
+    facility_tile_maps = facility_tile_maps or {}
+    tile_ids = gdf_tiles['tile_id'].astype(str).to_numpy()
+    tile_values = pd.DataFrame(
+        {c: gdf_tiles[c].to_numpy(dtype=float) for c in _TRACK_TILE_COLUMNS if c in gdf_tiles.columns},
+        index=tile_ids,
+    )
+    # reindex() below needs a unique index; a repeated tile_id keeps its first row.
+    tile_values = tile_values[~tile_values.index.duplicated(keep='first')]
+    facility_counts = {}
+    for ftype, col in FACILITY_TYPES.items():
+        fmap = facility_tile_maps.get(ftype)
+        if fmap is None or fmap.empty:
+            facility_counts[col] = None
+        else:
+            facility_counts[col] = fmap['tile_id'].dropna().astype(str).value_counts()
+    return tile_values, facility_counts
+
+
 def create_surge_tracks_view(gdf_tiles: gpd.GeoDataFrame, bm_df: pd.DataFrame,
-                             facility_tile_maps: Optional[Dict[str, pd.DataFrame]] = None) -> pd.DataFrame:
+                             facility_tile_maps: Optional[Dict[str, pd.DataFrame]] = None,
+                             prepared: Optional[Tuple[pd.DataFrame, Dict[str, Optional[pd.Series]]]] = None
+                             ) -> pd.DataFrame:
     """
     Per-member view for one threshold: one row per member that reaches the
     threshold in at least one tile of the country, 'zone_id' = member number,
-    and the sums over the tiles that member hits: severity_population,
+    the number of facilities in the tiles that member hits (severity_schools,
+    severity_hcs, severity_num_shelters, severity_num_wash; NaN when the
+    country has no data for that facility type), and the sums over those
+    tiles: severity_population, severity_adolescent_population,
     severity_school_age_population, severity_infant_population,
-    severity_adolescent_population, severity_built_surface_m2, plus the
-    number of facilities in those tiles (severity_schools, severity_hcs,
-    severity_num_shelters, severity_num_wash; NaN when the country has no
-    data for that facility type). Same columns as the wind tracks view,
-    without the envelope geometry (surge has none).
+    severity_built_surface_m2. Same columns in the same order as the wind
+    tracks view, without the envelope geometry (surge has none). Unlike wind,
+    a member that reaches no tile has no row (and a threshold no member
+    reaches gives an empty frame), and a member whose tiles are all NaN for a
+    column gets NaN there.
 
     Args:
         gdf_tiles: the country's mercator tiles.
@@ -376,41 +434,39 @@ def create_surge_tracks_view(gdf_tiles: gpd.GeoDataFrame, bm_df: pd.DataFrame,
         facility_tile_maps: optional {facility type: assign_facilities_to_tiles()
             result} for the keys of FACILITY_TYPES; a missing or empty entry
             gives NaN for that type.
+        prepared: optional prepare_surge_track_inputs() result for the same
+            gdf_tiles and facility_tile_maps; build it once and pass it in
+            when calling this for several thresholds.
     """
-    facility_tile_maps = facility_tile_maps or {}
-    columns = (['zone_id'] + [f'severity_{c}' for c in _TRACK_TILE_COLUMNS]
-               + list(FACILITY_TYPES.values()))
+    columns = (['zone_id'] + list(FACILITY_TYPES.values())
+               + [f'severity_{c}' for c in _TRACK_TILE_COLUMNS])
     if bm_df is None or bm_df.empty:
         return pd.DataFrame({c: pd.Series(dtype='int64' if c == 'zone_id' else 'float64') for c in columns})
 
+    tile_values_all, facility_count_series = (
+        prepared if prepared is not None else prepare_surge_track_inputs(gdf_tiles, facility_tile_maps))
     bits = bm_df['bits'].to_numpy(dtype=np.uint64)
     tile_ids = bm_df['tile_id'].astype(str).to_numpy()
-    tile_values = (gdf_tiles.assign(tile_id=gdf_tiles['tile_id'].astype(str))
-                   .set_index('tile_id')
-                   .reindex(tile_ids))
-    facility_counts = {}
-    for ftype, col in FACILITY_TYPES.items():
-        fmap = facility_tile_maps.get(ftype)
-        if fmap is None or fmap.empty:
-            facility_counts[col] = None
-        else:
-            counts = fmap['tile_id'].dropna().astype(str).value_counts()
-            facility_counts[col] = counts.reindex(tile_ids, fill_value=0).to_numpy(dtype=float)
+    tile_values = tile_values_all.reindex(tile_ids)
+    facility_counts = {
+        col: (None if counts is None else counts.reindex(tile_ids, fill_value=0).to_numpy(dtype=float))
+        for col, counts in facility_count_series.items()
+    }
 
     all_bits = np.bitwise_or.reduce(bits)
     rows = []
-    for m in range(1, 65):
+    for m in range(1, FULL_ENSEMBLE_SIZE + 1):
         bit = np.uint64(1) << np.uint64(m - 1)
         if not (all_bits & bit):
             continue
         covered = (bits & bit) != 0
         row = {'zone_id': m}
+        for col, counts in facility_counts.items():
+            row[col] = float(counts[covered].sum()) if counts is not None else np.nan
         for c in _TRACK_TILE_COLUMNS:
             vals = (tile_values[c].to_numpy(dtype=float) if c in tile_values.columns
                     else np.full(len(tile_ids), np.nan))
             row[f'severity_{c}'] = float(np.nansum(vals[covered])) if np.isfinite(vals[covered]).any() else np.nan
-        for col, counts in facility_counts.items():
-            row[col] = float(counts[covered].sum()) if counts is not None else np.nan
         rows.append(row)
     return pd.DataFrame(rows, columns=columns)
 
@@ -511,7 +567,8 @@ def create_surge_views_in_country(country: str, storm: str, date: str, df_cells:
         (files_written, written_paths): number of files written and their
         paths (for the caller's stale-file cleanup).
     """
-    from impact_analysis import assign_facilities_to_tiles  # lazy: impact_analysis imports this module
+    # lazy: impact_analysis imports this module
+    from impact_analysis import assign_facilities_to_tiles, project_tiles_for_facility_assignment
 
     heartbeat = heartbeat or (lambda: None)
     admin_inputs = admin_inputs or {}
@@ -542,12 +599,17 @@ def create_surge_views_in_country(country: str, storm: str, date: str, df_cells:
             files_written += 1
         heartbeat()
 
-    # Facilities: tile assignment once per type, reused for every threshold
+    # Facilities: tile assignment once per type, reused for every threshold. The
+    # tile grid is reprojected once per country and shared by every type (river
+    # flood does the same), not once per type that has an unmatched facility;
+    # coastal facilities just outside a tile are the usual unmatched case.
     facility_tile_maps = {}
+    tiles_proj = (project_tiles_for_facility_assignment(gdf_tiles)
+                  if any(g is not None and not g.empty for g, _ in facilities.values()) else None)
     for ftype, (gdf_fac, id_column) in facilities.items():
         if gdf_fac is None or gdf_fac.empty:
             continue
-        fmap = assign_facilities_to_tiles(gdf_fac, gdf_tiles, id_column)
+        fmap = assign_facilities_to_tiles(gdf_fac, gdf_tiles, id_column, tiles_proj=tiles_proj)
         facility_tile_maps[ftype] = fmap
         for th in thresholds_cm:
             view = create_surge_facility_view(gdf_fac, fmap, tile_views[th], id_column)
@@ -555,9 +617,10 @@ def create_surge_views_in_country(country: str, storm: str, date: str, df_cells:
             files_written += 1
         heartbeat()
 
-    # Per-member views
+    # Per-member views: the tile and facility inputs are prepared once, not per threshold
+    track_inputs = prepare_surge_track_inputs(gdf_tiles, facility_tile_maps)
     for th in thresholds_cm:
-        tracks = create_surge_tracks_view(gdf_tiles, bitmask_views[th], facility_tile_maps)
+        tracks = create_surge_tracks_view(gdf_tiles, bitmask_views[th], facility_tile_maps, prepared=track_inputs)
         written_paths.add(save_surge_tracks_view(tracks, country, storm, date, th))
         files_written += 1
     heartbeat()

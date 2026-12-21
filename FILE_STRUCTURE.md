@@ -599,11 +599,22 @@ tile probability is the number of members flooding it divided by 51 and the whol
 weighting by flooded share); a facility takes the probability of the tile that contains it, which
 keeps the tile and facility views consistent, since flooded cells are patchy within a tile.
 
+Read the surge `E_*` columns as an upper bound of the exposure. The surge cells are 15 arc-second cells
+(about 460 m north to south, 400 to 460 m east to west between 0 and 30 degrees latitude), roughly 24 to 28
+per zoom-14 tile (2.1 to 2.5 km across depending on latitude), so one cell
+reaching the threshold gives a whole tile its full population, a larger overstatement than river flood's
+(about 150 m flood pixels). Weighting a tile by its flooded cell share would be the tighter alternative.
+
 Surge runs in the wind job, in the same per-country call as wind (`create_views_from_envelopes_in_country()`),
 right after wind is saved and before gust, in its own try/except: a surge failure never affects the
-wind views and is reported in `country_errors` as `{country} surge: ...`. If no surge table exists for
-a storm/forecast (surge disabled upstream, or no low-lying coast near the storm), surge is silently
-skipped. Disable with `--skip-surge` (CLI) or the `skip_surge` widget (`04_scheduler_windgust.py`).
+wind views and is reported in `country_errors` as `{country} surge: ...`. A failed surge run leaves the
+surge files an earlier run of the same storm/forecast already wrote in place (the stale-file cleanup
+skips the surge directories after a surge failure). If the country's subprocess dies after wind finished
+(for example an out-of-memory kill), the wind result is kept and surge is reported as incomplete in the
+same way. A surge failure is not retried within the cycle. If no surge table exists for a storm/forecast
+(surge disabled upstream, or no low-lying coast near the storm), surge is silently skipped; the table
+is only read for storms that affect at least one processed country. Disable with `--skip-surge` (CLI) or
+the `skip_surge` widget (`04_scheduler_windgust.py`).
 
 ### 43. Surge School/HC/Shelter/WASH Impact Views
 **Location:** `{ROOT_DATA_DIR}/{VIEWS_DIR}/{school,hc,shelter,wash}_views_surge/{country}_{storm}_{date}_s{depth_cm}.parquet`
@@ -636,11 +647,13 @@ skipped. Disable with `--skip-surge` (CLI) or the `skip_surge` widget (`04_sched
 **Location:** `{ROOT_DATA_DIR}/{VIEWS_DIR}/track_views_surge/{country}_{storm}_{date}_s{depth_cm}.parquet`
 - **Example:** `geodb/aos_views/track_views_surge/JAM_MELISSA_20251028000000_s100.parquet`
 - **Format:** Parquet (DataFrame, no geometry: surge has no envelope polygon)
-- **Content:** one row per member reaching the threshold in the country, `zone_id` (member number),
-  `severity_population`, `severity_school_age_population`, `severity_infant_population`,
-  `severity_adolescent_population`, `severity_built_surface_m2` (sums over the tiles that member
-  floods), and `severity_schools`, `severity_hcs`, `severity_num_shelters`, `severity_num_wash`
-  (facilities in those tiles; NaN when the country has no data for that type)
+- **Content:** one row per member reaching the threshold in the country, in the column order of the
+  wind track view: `zone_id` (member number), `severity_schools`, `severity_hcs`,
+  `severity_num_shelters`, `severity_num_wash` (facilities in the tiles that member floods; NaN when the
+  country has no data for that type), then `severity_population`, `severity_adolescent_population`,
+  `severity_school_age_population`, `severity_infant_population`, `severity_built_surface_m2` (sums over
+  those tiles; NaN when every tile is NaN for the column). A member that reaches no tile has no row, and
+  a threshold no member reaches gives an empty frame
 - **Created by:** `create_surge_tracks_view()` → `save_surge_tracks_view()`
 
 ### 47. Surge Tile-Member Bitmask Views

@@ -690,12 +690,38 @@ def _process_one_country_isolated(country, storm, date, gdf_envelopes, zoom, gdf
             f"and was terminated"
         )
 
+    # One more drain: the child may have put its final result and exited between
+    # the last drain in the loop above and the liveness check, and a result already
+    # in the queue must win over the failure handling below.
+    _drain_queue()
     if final_result is None:
         # Killed before it could report anything at all, e.g. the child's
         # OWN out-of-memory kill (SIGKILL, exitcode -9) or a native-library
         # segfault. This is exactly the case this isolation is meant to
         # contain: the exit code tells us it died, but the process boundary
         # means it took nothing else down with it.
+        #
+        # If wind had already fully succeeded and saved (wind_checkpoint) and
+        # the child then died inside surge or gust, wind's result is kept, the
+        # same as the stalled-subprocess salvage above: the incomplete block is
+        # reported through gust_error / surge_error instead of the whole
+        # country being failed and retried. Only a block that was actually
+        # pending is reported (gust data present, surge data present and not
+        # skip_wind); a death with neither pending, or a clean exit, is not a
+        # post-wind failure and still raises below.
+        pending_gust = gdf_envelopes_gust is not None and not gdf_envelopes_gust.empty
+        pending_surge = df_surge is not None and not df_surge.empty and not skip_wind
+        died_abnormally = proc.exitcode not in (0, None)
+        if wind_checkpoint is not None and died_abnormally and (pending_gust or pending_surge):
+            wrote_base, files_written = wind_checkpoint
+            # Surge runs before gust inside the child and nothing marks which of the two
+            # was running, so both messages say "may not have", and any surge files
+            # already written are not counted in files_written.
+            reason = (f"subprocess exited with code {proc.exitcode} before finishing "
+                      f"(likely killed by the OS, e.g. an out-of-memory condition)")
+            gust_error = f"gust processing may not have completed: {reason}" if pending_gust else None
+            surge_error = f"surge processing may not have completed: {reason}" if pending_surge else None
+            return (wrote_base, files_written, gust_error, surge_error), set()
         raise RuntimeError(
             f"{country}: subprocess exited with code {proc.exitcode} before returning a result "
             f"(likely killed by the OS, e.g. an out-of-memory condition contained to this one country)"
@@ -2570,11 +2596,6 @@ def run_complete_impact_analysis(storm, date, countries, logger, zoom, skip_gust
         if not gdf_envelopes_gust.empty:
             logger.info(f"Loaded {len(gdf_envelopes_gust)} gust envelope records")
 
-        # Storm surge table: optional, independent of wind/gust, wind job only.
-        df_surge = pd.DataFrame() if (skip_surge or skip_wind) else load_surge_cells(storm, date)
-        if not df_surge.empty:
-            logger.info(f"Loaded storm surge table: {len(df_surge):,} flooded cells")
-
         def _python_buffer_check(candidate_countries):
             """100km buffer-per-country fallback check. Returns
             (found, unevaluated): found is the subset of candidate_countries
@@ -2738,6 +2759,13 @@ def run_complete_impact_analysis(storm, date, countries, logger, zoom, skip_gust
                     "unevaluated_countries": sorted(unevaluated_countries)}
 
         logger.info(f"Processing {len(affected_countries)} affected country/countries: {', '.join(affected_countries)}")
+
+        # Storm surge table: optional, independent of wind/gust, wind job only.
+        # Loaded only now that at least one country is affected, so a storm the
+        # pre-filter skips never lists or downloads surge/ from Blob.
+        df_surge = pd.DataFrame() if (skip_surge or skip_wind) else load_surge_cells(storm, date)
+        if not df_surge.empty:
+            logger.info(f"Loaded storm surge table: {len(df_surge):,} flooded cells")
 
         # Admin levels listed ONCE across every affected country, not per
         # country: get_initialized_admin_levels() lists the WHOLE shared
